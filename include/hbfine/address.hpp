@@ -63,15 +63,16 @@ inline Address decode_address(std::uint64_t address, std::uint64_t base,
     const auto offset = address - base;
     if (c.geometry == GeometryProfile::GroupedPlanes) {
         auto index = offset / c.page_bytes;
-        const int lane = static_cast<int>(index % c.planes_per_command_group);
-        index /= c.planes_per_command_group;
-        const int groups = c.stacks * command_groups_per_stack(c);
+        const int width = address_group_width(c);
+        const int lane = static_cast<int>(index % width);
+        index /= width;
+        const int groups = c.stacks * c.dies_per_stack * (c.planes_per_die / width);
         const int group = static_cast<int>(index % groups);
         const auto page = index / groups;
         Address result;
         result.stack = group % c.stacks;
         result.die = (group / c.stacks) % c.dies_per_stack;
-        result.plane = (group / c.stacks / c.dies_per_stack) * c.planes_per_command_group + lane;
+        result.plane = (group / c.stacks / c.dies_per_stack) * width + lane;
         const int physical_plane = result.die * c.planes_per_die + result.plane;
         result.channel = physical_plane % c.host_channels_per_stack;
         result.bank = physical_plane / c.host_channels_per_stack;
@@ -117,9 +118,10 @@ inline std::uint64_t encode_address(const Address& a, std::uint64_t base,
             a.bank != physical_plane / c.host_channels_per_stack)
             throw std::invalid_argument("contradictory grouped HBF address");
         const auto page = static_cast<std::uint64_t>(a.block) * c.pages_per_block + a.page;
-        const auto group = page * c.stacks * command_groups_per_stack(c) + command_group_id(a, c);
-        return base + (group * c.planes_per_command_group + a.plane % c.planes_per_command_group) *
-                          c.page_bytes + a.byte;
+        const int width = address_group_width(c);
+        const int groups = c.stacks * c.dies_per_stack * (c.planes_per_die / width);
+        const int group = a.stack + c.stacks * (a.die + c.dies_per_stack * (a.plane / width));
+        return base + ((page * groups + group) * width + a.plane % width) * c.page_bytes + a.byte;
     }
     if (physical_plane / c.planes_per_bank != a.channel * c.banks_per_channel + a.bank)
         throw std::invalid_argument("contradictory HBF Bank/Plane address");

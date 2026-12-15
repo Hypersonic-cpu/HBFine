@@ -25,6 +25,11 @@ void validate_config(const Config& c) {
         c.blocks_per_plane > 0 && c.blocks_per_plane <= 65536 &&
         c.pages_per_block > 0 && c.pages_per_block <= 65536 &&
         c.host_stripe_bytes == 4096;
+    if (c.planes_per_address_group != 0 &&
+        (!grouped_geometry || c.planes_per_address_group < 0 ||
+         c.planes_per_die % c.planes_per_address_group != 0 ||
+         c.planes_per_address_group % c.planes_per_command_group != 0))
+        throw std::invalid_argument("HBF address stripe must tile the die and align with Sense commands");
     if (c.enable_read_sram &&
         (c.allow_program || (!c.sram_bytes_per_plane && !c.base_die_sram_bytes_per_stack) ||
          !valid_bandwidth(c.read_sram_access_latency_ns) ||

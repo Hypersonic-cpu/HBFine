@@ -72,6 +72,24 @@ public:
             ++stats_.queue_stalls;
             return false;
         }
+        if (c_.prioritize_demand && request.read_path == ReadPath::Prefetch) {
+            // Keep speculation in the caller's queue until it can begin or
+            // join an already-started Sense. Process due demand first.
+            advance_events(now);
+            const auto& ch = channels_[channel];
+            if (parents_.size() + 1 >= capacity_ ||
+                ch.queued_beats + beats > c_.channel_queue_capacity - c_.page_bytes / 64)
+                return false;
+            const auto mapping = map_read(address, request.global_addr, base_, c_);
+            const auto& bank = banks_[mapping.unit];
+            if (!bank.queue.empty()) return false;
+            const bool matching = std::any_of(bank.buffers.begin(), bank.buffers.end(),
+                [&](const Buffer& buffer) { return buffer.page == mapping.buffer_key; });
+            const bool idle_slot = !bank.busy &&
+                std::any_of(bank.buffers.begin(), bank.buffers.end(),
+                    [](const Buffer& b) { return !b.pins && (b.ready || b.page == no_page); });
+            if (!matching && !idle_slot) return false;
+        }
         const auto mask = beats == 64 ? ~0ULL : ((1ULL << beats) - 1) << (address.byte / 64);
         if (write && writes_.contains(page) && (writes_.at(page).reserved_mask & mask))
             throw std::invalid_argument("overlapping HBF write pieces require a host-managed new block");
@@ -115,21 +133,15 @@ public:
                 schedule(ready, [this, beat] { receive_read(beat); });
             }
         }
+        if (c_.prioritize_demand && request.read_path == ReadPath::Prefetch)
+            advance_events(now);
         return true;
     }
 
     std::vector<Completion> advance(Time now) {
         if (now < last_time_) throw std::invalid_argument("HBF time moved backwards");
-        const Time limit = now;
-        while (!events_.empty() && events_.top().time <= limit) {
-            auto event = events_.top();
-            events_.pop();
-            current_ = event.time;
-            ++stats_.events_processed;
-            event.action();
-        }
-        current_ = limit;
-        stats_.elapsed_ps = limit;
+        advance_events(now);
+        stats_.elapsed_ps = now;
         last_time_ = now;
         std::vector<Completion> result;
         result.swap(completed_);
@@ -182,6 +194,18 @@ private:
     BandwidthSampler bandwidth_{c_.statistics_interval_ps,
                                 stats_.bandwidth_bins};
     std::unordered_set<std::uint64_t> grouped_sense_addresses_;
+
+    void advance_events(Time now) {
+        while (!events_.empty() && events_.top().time <= now) {
+            auto event = events_.top();
+            events_.pop();
+            current_ = event.time;
+            ++stats_.events_processed;
+            event.action();
+        }
+        current_ = now;
+        last_time_ = now;
+    }
 
     static Time us(double value) { return static_cast<Time>(std::ceil(value * 1000000)); }
     static Time ns(double value) { return static_cast<Time>(std::ceil(value * 1000)); }
@@ -472,6 +496,9 @@ private:
 
 Controller::Controller(const Config& config, std::uint64_t base, std::size_t capacity) {
     validate_config(config);
+    if (config.prioritize_demand &&
+        (config.dispatch_latency_ns != 0 || config.dispatch_interval_ns != 0))
+        throw std::invalid_argument("demand priority requires immediate controller dispatch");
     if (!capacity || base % 4096 || base > std::numeric_limits<std::uint64_t>::max() -
         static_cast<std::uint64_t>(config.stacks) * capacity_bytes_per_stack(config))
         throw std::invalid_argument("invalid HBF device base or request capacity");
